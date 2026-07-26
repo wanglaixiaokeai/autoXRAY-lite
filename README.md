@@ -1,12 +1,12 @@
 # autoXRAY-lite
 
-面向 Debian 12、个人 VPS、单用户长期使用的精简安装器。设计来源固定为 [`xVRVx/autoXRAY@a562bba96f58431f10673ffb2a16403f41d14e60`](https://github.com/xVRVx/autoXRAY/tree/a562bba96f58431f10673ffb2a16403f41d14e60)，但重新实现了安装、持久化、证书和验证流程。
+面向 Debian 12、个人 VPS、单用户长期使用的精简安装器。当前 lite 版本为 `v0.2.0`。设计来源固定为 [`xVRVx/autoXRAY@a562bba96f58431f10673ffb2a16403f41d14e60`](https://github.com/xVRVx/autoXRAY/tree/a562bba96f58431f10673ffb2a16403f41d14e60)，但重新实现了安装、持久化、证书和验证流程。
 
 只保留：
 
 1. VLESS RAW REALITY Vision：公网 `443/TCP`。
 2. VLESS XHTTP REALITY EXTRA：与 RAW 共用公网 `443/TCP`，fallback 到本机 `127.0.0.1:3333`，mode 为 `stream-one`。
-3. Hysteria2：公网 `8080/UDP`，TLS，Brutal 上下行参数为 100 Mbps。
+3. Hysteria2：公网 `8080/UDP`，TLS，默认 Brutal 参数为客户端上传 50 Mbps、下载 200 Mbps。
 
 删除了 MTProto、WARP、WebSocket、gRPC、额外 TLS/VLESS 入口及俄罗斯网站分流。
 
@@ -17,6 +17,17 @@
 ```bash
 sudo bash install-autoXRAY-lite.sh vpn.example.com you@example.com
 ```
+
+Hysteria2 默认按客户端视角限制为上传 50 Mbps、下载 200 Mbps，对应 2 vCPU / 0.5 GiB、200 Mbps VPS 的常见单用户场景。这里的 200 Mbps 应当理解为上限而不是保证速度；可在首次安装时按客户端真实线路覆盖。例如高峰期存在持续丢包时，可先降到 150 Mbps：
+
+```bash
+sudo HY2_UP_MBPS=50 HY2_DOWN_MBPS=150 \
+  bash install-autoXRAY-lite.sh vpn.example.com you@example.com
+```
+
+带宽值会写入持久状态；服务端会自动按方向反转限制，因为服务端上传对应客户端下载。
+
+Hysteria2 官方 URI 规范不携带带宽值，所以 GUI 通过 `hy2://` 导入时可能使用自身的 BBR/Brutal 设置；生成的 Xray JSON 和 sing-box JSON 会包含上述值。
 
 前提：
 
@@ -72,7 +83,7 @@ XHTTP REALITY 客户端使用同一地址和 REALITY 握手，但不带 Vision�
 
 ### 6. Hysteria2
 
-Hysteria2 是独立应用代理协议，监听 `0.0.0.0:8080/UDP`，使用同一 Let's Encrypt 证书、独立认证密码、ALPN h3 和 Xray 的 Brutal QUIC 参数。请确认云安全组放行的是 UDP 8080，不是 TCP 8080。
+Hysteria2 是独立应用代理协议，监听 `0.0.0.0:8080/UDP`，使用同一 Let's Encrypt 证书、独立认证密码、ALPN h3 和 Xray 的 Brutal QUIC 参数。默认客户端上传/下载上限为 50/200 Mbps，可通过安装环境变量调整。请确认云安全组放行的是 UDP 8080，不是 TCP 8080。
 
 ### 7. Xray 服务加固和验证
 
@@ -85,9 +96,31 @@ systemd 服务使用专用的 `autoxraylite:autoxraylite`，仅保留绑定低�
 nginx -t
 ```
 
-只有两项均成功才启动 Xray。
+服务端 Xray 配置和 Nginx 配置均成功后才会继续启动。
 
-### 8. 客户端输出
+实际安装器还会分别测试三份生成的 Xray 客户端配置，并用 `jq` 检查组合 JSON 和 sing-box JSON；任何一项失败都不会启动新服务。
+
+### 8. 低负载设计
+
+- RAW REALITY Vision 仍是默认主力，路径最短、封装最少。
+- XHTTP EXTRA 保留长连接复用，XMUX 并发从 `3-5` 调整为 `2-3`，Padding 从 `400-800` 降至 `100-300` 字节，并延长流复用时间；在 2 vCPU 上兼顾网页并发和额外开销。
+- 路由 `domainStrategy` 使用 `AsIs`，避免仅为匹配私有地址规则而提前解析每个域名；直接访问私有 IP 仍会被拦截。
+- 私网拦截改用明确 CIDR，不再依赖 GeoIP/GeoSite 数据文件；安装器只部署 Xray 二进制，减少磁盘占用和不必要的数据依赖。
+- freedom 出站从硬失败的 `ForceIPv4` 调整为可回退的 `UseIPv4`。
+- 本地 Nginx self-steal/订阅站点关闭 access log，减少长期磁盘写入；错误日志仍保留。
+- Hysteria2 服务端限制最多 256 个并发 QUIC 入站流，并关闭空闲 keepalive；不缩小 QUIC 接收窗口，以免牺牲高延迟线路吞吐。
+- 不修改全局 sysctl、BBR 或 Nginx 主配置，避免为了很小的收益影响 VPS 上其他服务。
+
+对于 0.5 GiB 内存 VPS，运行期以 RAW REALITY 为主通常更轻。安装阶段的 APT、Certbot 和解压会出现短时内存峰值；如果系统没有 Swap，安装器会提示准备约 512 MiB Swap，但不会自动修改磁盘或系统参数。
+
+### 9. 阿里云东京轻量服务器注意事项
+
+- 阿里云将轻量服务器公网带宽描述为峰值而非承诺值，高峰期可能出现限速或丢包。200 Mbps 套餐先用默认的 Hysteria2 下载 200 Mbps；若实测丢包、延迟或 CPU 升高，优先把 `HY2_DOWN_MBPS` 降至 150 或 100，而不是继续提高 Brutal 参数。
+- 阿里云轻量服务器防火墙通常不会默认开放 UDP 8080，需要在控制台新增 `UDP/8080` 规则；不要新增 TCP 3333、TCP 9443 或 TCP 8080。
+- 同时检查套餐的月流量额度。端口速度达到 200 Mbps 并不代表可以长期满速传输，耗尽流量包可能产生限速或额外费用。
+- 阿里云国际站轻量服务器使用说明列有禁止“traffic penetration”的条款；个人自用代理是否落入该条款需要向阿里云确认。部署前应核对当前套餐条款和可接受使用政策。
+
+### 10. 客户端输出
 
 安装后生成：
 
@@ -112,7 +145,7 @@ sing-box 官方列出的 V2Ray transports 不包含 XHTTP，因此 sing-box 文�
 
 由于不同 GUI 捆绑的内核版本不同，XHTTP EXTRA、Xray Hysteria2 与 sing-box Hysteria2 的端到端兼容性仍应在实际客户端验证。建议优先使用生成的 Xray JSON；导入失败时先升级客户端内核。
 
-### 9. 卸载
+### 11. 卸载
 
 保留身份，以便以后无损重装：
 
