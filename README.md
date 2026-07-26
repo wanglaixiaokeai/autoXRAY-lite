@@ -1,6 +1,6 @@
 # autoXRAY-lite
 
-面向 Debian 12、个人 VPS、单用户长期使用的精简安装器。当前 lite 版本为 `v0.2.0`。设计来源固定为 [`xVRVx/autoXRAY@a562bba96f58431f10673ffb2a16403f41d14e60`](https://github.com/xVRVx/autoXRAY/tree/a562bba96f58431f10673ffb2a16403f41d14e60)，但重新实现了安装、持久化、证书和验证流程。
+面向 Debian 12、个人 VPS、单用户长期使用的精简安装器。当前 lite 版本为 `v0.2.1`。设计来源固定为 [`xVRVx/autoXRAY@a562bba96f58431f10673ffb2a16403f41d14e60`](https://github.com/xVRVx/autoXRAY/tree/a562bba96f58431f10673ffb2a16403f41d14e60)，但重新实现了安装、持久化、证书和验证流程。
 
 只保留：
 
