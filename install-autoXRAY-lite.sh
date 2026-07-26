@@ -9,6 +9,9 @@ umask 077
 readonly XRAY_VERSION="v26.7.11"
 readonly XRAY_AMD64_SHA256="aa11c3685c71da0ffc71e511db50404609e7e963bb914b048f59a6a00af8930e"
 readonly XRAY_ARM64_SHA256="89cfe01674d7c9f6847b7dd9389537be9acb3b9dc3c6cb9fdeba87a3e4e57fc1"
+readonly LITE_VERSION="v0.2.0"
+readonly DEFAULT_HY2_UP_MBPS="50"
+readonly DEFAULT_HY2_DOWN_MBPS="200"
 readonly STATE_DIR="/etc/autoXRAY-lite"
 readonly STATE_FILE="${STATE_DIR}/state.env"
 readonly MARKER_FILE="${STATE_DIR}/managed"
@@ -16,7 +19,6 @@ readonly CLIENT_DIR="${STATE_DIR}/clients"
 readonly CERT_DIR="${STATE_DIR}/cert"
 readonly XRAY_CONFIG="${STATE_DIR}/xray-server.json"
 readonly XRAY_BIN="/usr/local/bin/xray"
-readonly XRAY_SHARE_DIR="/usr/local/share/xray"
 readonly XRAY_SERVICE="/etc/systemd/system/xray.service"
 readonly XRAY_USER="autoxraylite"
 readonly XRAY_GROUP="autoxraylite"
@@ -52,6 +54,15 @@ require_root_and_os() {
     die "仅支持 Debian 12；检测到 ${PRETTY_NAME:-unknown}。"
 }
 
+check_memory_headroom() {
+  local mem_kib swap_kib
+  mem_kib="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+  swap_kib="$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)"
+  if (( mem_kib < 600000 && swap_kib == 0 )); then
+    warn "内存不足 600 MiB 且没有 Swap；运行期通常可用，但 APT/Certbot 安装阶段可能触发 OOM。建议准备 512 MiB Swap。"
+  fi
+}
+
 ensure_preflight_tools() {
   if ! command -v ss >/dev/null 2>&1; then
     log "安装端口检查所需的 iproute2。"
@@ -71,6 +82,12 @@ validate_email() {
   local value=$1
   [[ "$value" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}$ ]] || \
     die "邮箱格式无效：$value"
+}
+
+validate_mbps() {
+  local name=$1 value=$2
+  [[ "$value" =~ ^(0|[1-9][0-9]*)$ ]] || die "${name} 必须是整数 Mbps：${value}"
+  (( 10#$value >= 1 && 10#$value <= 10000 )) || die "${name} 必须在 1-10000 Mbps 之间：${value}"
 }
 
 listener_tcp() {
@@ -128,6 +145,8 @@ check_existing_installation() {
 load_or_initialize_identity() {
   local requested_domain=${1:-}
   local requested_email=${2:-}
+  local requested_hy2_up=${HY2_UP_MBPS:-$DEFAULT_HY2_UP_MBPS}
+  local requested_hy2_down=${HY2_DOWN_MBPS:-$DEFAULT_HY2_DOWN_MBPS}
 
   if [[ -f "$STATE_FILE" ]]; then
     [[ "$(stat -c '%U:%G' "$STATE_FILE")" == "root:root" ]] || die "状态文件必须属于 root:root。"
@@ -135,6 +154,8 @@ load_or_initialize_identity() {
     # state.env 只由本脚本写入，值在写入前均经过格式约束。
     # shellcheck disable=SC1090
     source "$STATE_FILE"
+    HY2_UP_MBPS="${HY2_UP_MBPS:-$requested_hy2_up}"
+    HY2_DOWN_MBPS="${HY2_DOWN_MBPS:-$requested_hy2_down}"
     validate_domain "$DOMAIN"
     validate_email "$EMAIL"
     if [[ -n "$requested_domain" && "$requested_domain" != "$DOMAIN" ]]; then
@@ -145,9 +166,14 @@ load_or_initialize_identity() {
     [[ -n "$requested_domain" ]] || die "用法：sudo bash $0 <域名> [邮箱]"
     DOMAIN="$requested_domain"
     EMAIL="${requested_email:-admin@${DOMAIN}}"
+    HY2_UP_MBPS="$requested_hy2_up"
+    HY2_DOWN_MBPS="$requested_hy2_down"
     validate_domain "$DOMAIN"
     validate_email "$EMAIL"
   fi
+
+  validate_mbps "HY2_UP_MBPS" "$HY2_UP_MBPS"
+  validate_mbps "HY2_DOWN_MBPS" "$HY2_DOWN_MBPS"
 }
 
 install_packages() {
@@ -203,9 +229,6 @@ install_xray() {
   unzip -q "${tmpdir}/${asset}" -d "$tmpdir/unpacked"
 
   install -D -o root -g root -m 0755 "${tmpdir}/unpacked/xray" "$XRAY_BIN"
-  install -d -o root -g root -m 0755 "$XRAY_SHARE_DIR"
-  install -o root -g root -m 0644 "${tmpdir}/unpacked/geoip.dat" "${XRAY_SHARE_DIR}/geoip.dat"
-  install -o root -g root -m 0644 "${tmpdir}/unpacked/geosite.dat" "${XRAY_SHARE_DIR}/geosite.dat"
 
   rm -rf -- "$tmpdir"
   trap - RETURN
@@ -213,23 +236,23 @@ install_xray() {
 }
 
 create_state_if_missing() {
-  [[ -f "$STATE_FILE" ]] && return 0
+  if [[ ! -f "$STATE_FILE" ]]; then
+    local key_output
+    log "首次安装：生成并持久化单用户凭据。"
+    UUID="$($XRAY_BIN uuid)"
+    key_output="$($XRAY_BIN x25519)"
+    REALITY_PRIVATE_KEY="$(printf '%s\n' "$key_output" | sed -n 's/^PrivateKey: //p')"
+    REALITY_PUBLIC_KEY="$(printf '%s\n' "$key_output" | sed -n -e 's/^Password (PublicKey): //p' -e 's/^PublicKey: //p' | head -n 1)"
+    SHORT_ID="$(openssl rand -hex 8)"
+    HY2_PASSWORD="$(openssl rand -hex 16)"
+    XHTTP_PATH="$(openssl rand -hex 8)"
+    SUBSCRIPTION_PATH="$(openssl rand -hex 16)"
 
-  local key_output
-  log "首次安装：生成并持久化单用户凭据。"
-  UUID="$($XRAY_BIN uuid)"
-  key_output="$($XRAY_BIN x25519)"
-  REALITY_PRIVATE_KEY="$(printf '%s\n' "$key_output" | sed -n 's/^PrivateKey: //p')"
-  REALITY_PUBLIC_KEY="$(printf '%s\n' "$key_output" | sed -n -e 's/^Password (PublicKey): //p' -e 's/^PublicKey: //p' | head -n 1)"
-  SHORT_ID="$(openssl rand -hex 8)"
-  HY2_PASSWORD="$(openssl rand -hex 16)"
-  XHTTP_PATH="$(openssl rand -hex 8)"
-  SUBSCRIPTION_PATH="$(openssl rand -hex 16)"
+    [[ -n "$UUID" && -n "$REALITY_PRIVATE_KEY" && -n "$REALITY_PUBLIC_KEY" ]] || \
+      die "生成 Xray 凭据失败。"
+  fi
 
-  [[ -n "$UUID" && -n "$REALITY_PRIVATE_KEY" && -n "$REALITY_PUBLIC_KEY" ]] || \
-    die "生成 Xray 凭据失败。"
-
-  # 目录可遍历，敏感文件本身仍为 600；这样 nginx(www-data) 和 xray(nogroup)
+  # 目录可遍历，敏感文件本身仍为 600；这样 nginx(www-data) 和 xray(autoxraylite)
   # 才能分别读取各自的受限子目录/文件。
   install -d -o root -g root -m 0755 "$STATE_DIR"
   cat >"$STATE_FILE" <<EOF
@@ -240,6 +263,8 @@ REALITY_PRIVATE_KEY='${REALITY_PRIVATE_KEY}'
 REALITY_PUBLIC_KEY='${REALITY_PUBLIC_KEY}'
 SHORT_ID='${SHORT_ID}'
 HY2_PASSWORD='${HY2_PASSWORD}'
+HY2_UP_MBPS='${HY2_UP_MBPS}'
+HY2_DOWN_MBPS='${HY2_DOWN_MBPS}'
 XHTTP_PATH='${XHTTP_PATH}'
 SUBSCRIPTION_PATH='${SUBSCRIPTION_PATH}'
 EOF
@@ -365,6 +390,7 @@ server {
     server_name ${DOMAIN};
     root ${WEB_ROOT};
     index index.html;
+    access_log off;
 
     ssl_certificate /etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/${DOMAIN}/privkey.pem;
@@ -379,25 +405,37 @@ server {
     location = /${SUBSCRIPTION_PATH}.txt {
         alias ${CLIENT_DIR}/subscription.txt;
         default_type text/plain;
-        add_header Cache-Control "no-store" always;
+        etag off;
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy no-referrer always;
     }
 
     location = /${SUBSCRIPTION_PATH}-links.txt {
         alias ${CLIENT_DIR}/share-links.txt;
         default_type text/plain;
-        add_header Cache-Control "no-store" always;
+        etag off;
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy no-referrer always;
     }
 
     location = /${SUBSCRIPTION_PATH}.json {
         alias ${CLIENT_DIR}/xray-bundle.json;
         default_type application/json;
-        add_header Cache-Control "no-store" always;
+        etag off;
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy no-referrer always;
     }
 
     location = /${SUBSCRIPTION_PATH}-sing-box.json {
         alias ${CLIENT_DIR}/sing-box.json;
         default_type application/json;
-        add_header Cache-Control "no-store" always;
+        etag off;
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy no-referrer always;
     }
 
     location / {
@@ -529,8 +567,10 @@ write_xray_server_config() {
         "finalmask": {
           "quicParams": {
             "congestion": "brutal",
-            "brutalUp": "100 mbps",
-            "brutalDown": "100 mbps"
+            "brutalUp": "${HY2_DOWN_MBPS} mbps",
+            "brutalDown": "${HY2_UP_MBPS} mbps",
+            "keepAlivePeriod": 0,
+            "maxIncomingStreams": 256
           }
         }
       }
@@ -541,7 +581,7 @@ write_xray_server_config() {
       "tag": "direct",
       "protocol": "freedom",
       "settings": {
-        "domainStrategy": "ForceIPv4"
+        "domainStrategy": "UseIPv4"
       }
     },
     {
@@ -550,10 +590,24 @@ write_xray_server_config() {
     }
   ],
   "routing": {
-    "domainStrategy": "IPIfNonMatch",
+    "domainStrategy": "AsIs",
     "rules": [
       {
-        "ip": ["geoip:private"],
+        "ip": [
+          "0.0.0.0/8",
+          "10.0.0.0/8",
+          "100.64.0.0/10",
+          "127.0.0.0/8",
+          "169.254.0.0/16",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "224.0.0.0/4",
+          "240.0.0.0/4",
+          "::1/128",
+          "fc00::/7",
+          "fe80::/10",
+          "ff00::/8"
+        ],
         "outboundTag": "block"
       },
       {
@@ -639,7 +693,8 @@ write_client_files() {
   local extra_json extra_encoded path_encoded raw_uri xhttp_uri hy2_uri
   install -d -o root -g www-data -m 0750 "$CLIENT_DIR"
 
-  extra_json='{"noGRPCHeader":false,"scMaxEachPostBytes":1500000,"scMinPostsIntervalMs":20,"scStreamUpServerSecs":"60-240","xPaddingBytes":"400-800","xmux":{"cMaxReuseTimes":"1000-3000","hKeepAlivePeriod":0,"hMaxRequestTimes":"400-700","hMaxReusableSecs":"1200-1800","maxConcurrency":"3-5","maxConnections":0}}'
+  # 2 vCPU/低内存平衡配置：保留吞吐所需并发，减少 Padding，并延长复用时间。
+  extra_json='{"noGRPCHeader":false,"scMaxEachPostBytes":1500000,"scMinPostsIntervalMs":20,"scStreamUpServerSecs":"120-300","xPaddingBytes":"100-300","xmux":{"cMaxReuseTimes":"1000-3000","hKeepAlivePeriod":0,"hMaxRequestTimes":"400-700","hMaxReusableSecs":"1200-1800","maxConcurrency":"2-3","maxConnections":0}}'
   extra_encoded="$(jq -rn --arg value "$extra_json" '$value|@uri')"
   path_encoded="$(jq -rn --arg value "/${XHTTP_PATH}" '$value|@uri')"
 
@@ -754,8 +809,8 @@ EOF
         "finalmask": {
           "quicParams": {
             "congestion": "brutal",
-            "brutalUp": "100 mbps",
-            "brutalDown": "100 mbps"
+            "brutalUp": "${HY2_UP_MBPS} mbps",
+            "brutalDown": "${HY2_DOWN_MBPS} mbps"
           }
         }
       }
@@ -815,8 +870,8 @@ EOF
       "tag": "hysteria2",
       "server": "${DOMAIN}",
       "server_port": 8080,
-      "up_mbps": 100,
-      "down_mbps": 100,
+      "up_mbps": ${HY2_UP_MBPS},
+      "down_mbps": ${HY2_DOWN_MBPS},
       "password": "${HY2_PASSWORD}",
       "tls": {
         "enabled": true,
@@ -843,6 +898,10 @@ EOF
 validate_and_start() {
   log "验证 Xray 与 Nginx 配置。"
   "$XRAY_BIN" run -test -config "$XRAY_CONFIG"
+  "$XRAY_BIN" run -test -config "${CLIENT_DIR}/xray-raw-reality.json"
+  "$XRAY_BIN" run -test -config "${CLIENT_DIR}/xray-xhttp-reality.json"
+  "$XRAY_BIN" run -test -config "${CLIENT_DIR}/xray-hysteria2.json"
+  jq -e empty "${CLIENT_DIR}/xray-bundle.json" "${CLIENT_DIR}/sing-box.json" >/dev/null
   nginx -t
 
   systemctl daemon-reload
@@ -863,6 +922,7 @@ print_result() {
 ============================================================
 autoXRAY-lite 安装完成
 ============================================================
+autoXRAY-lite:    ${LITE_VERSION}
 Xray:             ${XRAY_VERSION}
 服务端配置:       ${XRAY_CONFIG}
 持久状态:         ${STATE_FILE}
@@ -888,6 +948,7 @@ ${xhttp_uri}
 
 Hysteria2:
 ${hy2_uri}
+Brutal 带宽:      上传 ${HY2_UP_MBPS} Mbps / 下载 ${HY2_DOWN_MBPS} Mbps
 
 请在云安全组/防火墙中仅放行：
 - TCP 80   （Let's Encrypt HTTP-01）
@@ -901,6 +962,7 @@ EOF
 
 main() {
   require_root_and_os
+  check_memory_headroom
   ensure_preflight_tools
   check_existing_installation
   load_or_initialize_identity "${1:-}" "${2:-}"
