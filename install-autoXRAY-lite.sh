@@ -9,7 +9,7 @@ umask 077
 readonly XRAY_VERSION="v26.7.11"
 readonly XRAY_AMD64_SHA256="aa11c3685c71da0ffc71e511db50404609e7e963bb914b048f59a6a00af8930e"
 readonly XRAY_ARM64_SHA256="89cfe01674d7c9f6847b7dd9389537be9acb3b9dc3c6cb9fdeba87a3e4e57fc1"
-readonly LITE_VERSION="v0.2.0"
+readonly LITE_VERSION="v0.2.1"
 readonly DEFAULT_HY2_UP_MBPS="50"
 readonly DEFAULT_HY2_DOWN_MBPS="200"
 readonly STATE_DIR="/etc/autoXRAY-lite"
@@ -901,7 +901,8 @@ validate_and_start() {
   "$XRAY_BIN" run -test -config "${CLIENT_DIR}/xray-raw-reality.json"
   "$XRAY_BIN" run -test -config "${CLIENT_DIR}/xray-xhttp-reality.json"
   "$XRAY_BIN" run -test -config "${CLIENT_DIR}/xray-hysteria2.json"
-  jq -e empty "${CLIENT_DIR}/xray-bundle.json" "${CLIENT_DIR}/sing-box.json" >/dev/null
+  jq -e 'type == "array" and length == 3' "${CLIENT_DIR}/xray-bundle.json" >/dev/null
+  jq -e 'type == "object"' "${CLIENT_DIR}/sing-box.json" >/dev/null
   nginx -t
 
   systemctl daemon-reload
