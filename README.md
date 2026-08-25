@@ -1,12 +1,12 @@
 # autoXRAY-lite
 
-面向 Debian 12、个人 VPS、单用户长期使用的精简安装器。当前 lite 版本为 `v0.2.1`。设计来源固定为 [`xVRVx/autoXRAY@a562bba96f58431f10673ffb2a16403f41d14e60`](https://github.com/xVRVx/autoXRAY/tree/a562bba96f58431f10673ffb2a16403f41d14e60)，但重新实现了安装、持久化、证书和验证流程。
+面向 Debian 12、个人 VPS、单用户长期使用的精简安装器。当前 lite 版本为 `v0.3.0`。设计来源固定为 [`xVRVx/autoXRAY@a562bba96f58431f10673ffb2a16403f41d14e60`](https://github.com/xVRVx/autoXRAY/tree/a562bba96f58431f10673ffb2a16403f41d14e60)，但重新实现了安装、持久化、证书和验证流程。
 
 只保留：
 
 1. VLESS RAW REALITY Vision：公网 `443/TCP`。
 2. VLESS XHTTP REALITY EXTRA：与 RAW 共用公网 `443/TCP`，fallback 到本机 `127.0.0.1:3333`，mode 为 `stream-one`。
-3. Hysteria2：公网 `8080/UDP`，TLS，默认 Brutal 参数为客户端上传 50 Mbps、下载 200 Mbps。
+3. Hysteria2：公网 `443/UDP`，TLS，默认使用 BBR，不写固定 Brutal 带宽。
 
 删除了 MTProto、WARP、WebSocket、gRPC、额外 TLS/VLESS 入口及俄罗斯网站分流。
 
@@ -18,23 +18,14 @@
 sudo bash install-autoXRAY-lite.sh vpn.example.com you@example.com
 ```
 
-Hysteria2 默认按客户端视角限制为上传 50 Mbps、下载 200 Mbps，对应 2 vCPU / 0.5 GiB、200 Mbps VPS 的常见单用户场景。这里的 200 Mbps 应当理解为上限而不是保证速度；可在首次安装时按客户端真实线路覆盖。例如高峰期存在持续丢包时，可先降到 150 Mbps：
-
-```bash
-sudo HY2_UP_MBPS=50 HY2_DOWN_MBPS=150 \
-  bash install-autoXRAY-lite.sh vpn.example.com you@example.com
-```
-
-带宽值会写入持久状态；服务端会自动按方向反转限制，因为服务端上传对应客户端下载。
-
-Hysteria2 官方 URI 规范不携带带宽值，所以 GUI 通过 `hy2://` 导入时可能使用自身的 BBR/Brutal 设置；生成的 Xray JSON 和 sing-box JSON 会包含上述值。
+`v0.3.0` 将 Hysteria2 从 UDP 8080 改为 UDP 443，并将默认拥塞控制从固定 Brutal 50/200 改为 BBR。由旧版升级后需要在云安全组放行 UDP 443，并重新导入 Hysteria2 客户端链接；TCP 443 与 UDP 443 可以同时使用，不冲突。
 
 前提：
 
 - Debian 12，root 权限。
 - 域名已有 IPv4 A 记录指向 VPS。
-- TCP 80、TCP 443、UDP 8080 可从公网访问。
-- TCP 443、TCP 3333、TCP 9443 和 UDP 8080 未被其他服务占用。
+- TCP 80、TCP 443、UDP 443 可从公网访问。
+- TCP 443、TCP 3333、TCP 9443 和 UDP 443 未被其他服务占用。
 - 如果 TCP 80 已使用，只允许现有 Nginx 占用；Apache/Caddy 等会导致安装器停止。
 
 重复执行相同命令不会重新生成 UUID、REALITY 密钥、Short ID、Hysteria2 密码、XHTTP path 或订阅 path。状态保存在 `/etc/autoXRAY-lite/state.env`，权限为 `600 root:root`。
@@ -47,10 +38,10 @@ Hysteria2 官方 URI 规范不携带带宽值，所以 GUI 通过 `hy2://` 导�
 
 ### 2. 固定版本的 Xray 安装
 
-不执行任何远程 Bash 脚本。安装器直接下载官方 Xray `v26.7.11` 发布包，仅支持 amd64/arm64，并使用脚本内置 SHA-256 校验：
+不执行任何远程 Bash 脚本。安装器直接下载官方 Xray `v26.7.28` 发布包，仅支持 amd64/arm64，并使用脚本内置 SHA-256 校验：
 
-- amd64：`aa11c3685c71da0ffc71e511db50404609e7e963bb914b048f59a6a00af8930e`
-- arm64：`89cfe01674d7c9f6847b7dd9389537be9acb3b9dc3c6cb9fdeba87a3e4e57fc1`
+- amd64：`8195d909f1109b8f3d99eefe401a3c451d7bf4af71f24d3815420f77e5dd2a40`
+- arm64：`f5698bb218ada3b4022db26fafc39601c5f53b46b19eb76c9616325985807501`
 
 Nginx、Certbot、curl、jq 等来自 Debian 12 apt 仓库；它们不是远程执行脚本。
 
@@ -83,11 +74,11 @@ XHTTP REALITY 客户端使用同一地址和 REALITY 握手，但不带 Vision�
 
 ### 6. Hysteria2
 
-Hysteria2 是独立应用代理协议，监听 `0.0.0.0:8080/UDP`，使用同一 Let's Encrypt 证书、独立认证密码、ALPN h3 和 Xray 的 Brutal QUIC 参数。默认客户端上传/下载上限为 50/200 Mbps，可通过安装环境变量调整。请确认云安全组放行的是 UDP 8080，不是 TCP 8080。
+Hysteria2 是独立应用代理协议，监听 `0.0.0.0:443/UDP`，使用同一 Let's Encrypt 证书、独立认证密码和 ALPN h3。服务端不再写固定 Brutal 速率，客户端默认走 BBR；这在 0.5 GiB VPS 和家用路由器上更克制，也避免线路低于预设速率时持续抢带宽。Hysteria2 还会用本地静态站点响应 HTTP/3 伪装请求。请确认云安全组放行的是 UDP 443，而不仅是 TCP 443。
 
 ### 7. Xray 服务加固和验证
 
-systemd 服务使用专用的 `autoxraylite:autoxraylite`，仅保留绑定低端口所需的 `CAP_NET_BIND_SERVICE`，并启用 `NoNewPrivileges`、`ProtectHome`、`ProtectSystem=strict` 等限制。
+systemd 服务使用专用的 `autoxraylite:autoxraylite`，仅保留绑定低端口所需的 `CAP_NET_BIND_SERVICE`，并启用 `NoNewPrivileges`、`ProtectHome`、`ProtectSystem=strict` 等限制。服务将 Go 堆软上限设为 256 MiB，文件描述符上限设为 65536，并在每次启动前再次验证正式 Xray 配置。
 
 任何启动或重启之前都会执行：
 
@@ -103,20 +94,20 @@ nginx -t
 ### 8. 低负载设计
 
 - RAW REALITY Vision 仍是默认主力，路径最短、封装最少。
-- XHTTP EXTRA 保留长连接复用，XMUX 并发从 `3-5` 调整为 `2-3`，Padding 从 `400-800` 降至 `100-300` 字节，并延长流复用时间；在 2 vCPU 上兼顾网页并发和额外开销。
+- XHTTP EXTRA 将 Padding 保持在 `100-300` 字节，并把外层连接明确限制为最多 3 条。它不再使用 `maxConcurrency: 2-3`，避免多设备路由器在并发稍高时不断建立新的 TLS/REALITY 外层连接；连接按 600-900 个请求或 1800-3000 秒轮换。
 - 路由 `domainStrategy` 使用 `AsIs`，避免仅为匹配私有地址规则而提前解析每个域名；直接访问私有 IP 仍会被拦截。
 - 私网拦截改用明确 CIDR，不再依赖 GeoIP/GeoSite 数据文件；安装器只部署 Xray 二进制，减少磁盘占用和不必要的数据依赖。
 - freedom 出站从硬失败的 `ForceIPv4` 调整为可回退的 `UseIPv4`。
 - 本地 Nginx self-steal/订阅站点关闭 access log，减少长期磁盘写入；错误日志仍保留。
-- Hysteria2 服务端限制最多 256 个并发 QUIC 入站流，并关闭空闲 keepalive；不缩小 QUIC 接收窗口，以免牺牲高延迟线路吞吐。
+- Hysteria2 服务端限制最多 128 个并发 QUIC 入站流，默认 BBR，不写固定 Brutal 带宽；UDP 443 与 TCP 443 共存。
 - 不修改全局 sysctl、BBR 或 Nginx 主配置，避免为了很小的收益影响 VPS 上其他服务。
 
-对于 0.5 GiB 内存 VPS，运行期以 RAW REALITY 为主通常更轻。安装阶段的 APT、Certbot 和解压会出现短时内存峰值；如果系统没有 Swap，安装器会提示准备约 512 MiB Swap，但不会自动修改磁盘或系统参数。
+对于 0.5 GiB 内存 VPS，运行期以 RAW REALITY 为主通常更轻。安装阶段的 APT、Certbot 和解压会出现短时内存峰值；当物理内存低于 600 MiB 且系统没有活动 Swap 时，安装器会创建 1 GiB `/swapfile`、启用它并写入 `/etc/fstab`。如果 `/swapfile` 已存在但未启用，安装器会停止并要求人工检查，不会覆盖未知文件。
 
 ### 9. 阿里云东京轻量服务器注意事项
 
-- 阿里云将轻量服务器公网带宽描述为峰值而非承诺值，高峰期可能出现限速或丢包。200 Mbps 套餐先用默认的 Hysteria2 下载 200 Mbps；若实测丢包、延迟或 CPU 升高，优先把 `HY2_DOWN_MBPS` 降至 150 或 100，而不是继续提高 Brutal 参数。
-- 阿里云轻量服务器防火墙通常不会默认开放 UDP 8080，需要在控制台新增 `UDP/8080` 规则；不要新增 TCP 3333、TCP 9443 或 TCP 8080。
+- 阿里云将轻量服务器公网带宽描述为峰值而非承诺值，高峰期可能出现限速或丢包。默认 BBR 会跟随实际线路，不再假设套餐峰值就是可持续速度；只有经过实测且确实需要时，才应在客户端单独启用 Brutal。
+- 阿里云轻量服务器防火墙通常不会因为已开放 TCP 443 就自动开放 UDP 443，需要在控制台单独新增 `UDP/443` 规则；不要新增 TCP 3333 或 TCP 9443。
 - 同时检查套餐的月流量额度。端口速度达到 200 Mbps 并不代表可以长期满速传输，耗尽流量包可能产生限速或额外费用。
 - 阿里云国际站轻量服务器使用说明列有禁止“traffic penetration”的条款；个人自用代理是否落入该条款需要向阿里云确认。部署前应核对当前套餐条款和可接受使用政策。
 
@@ -159,7 +150,7 @@ sudo bash uninstall-autoXRAY-lite.sh
 sudo bash uninstall-autoXRAY-lite.sh --purge
 ```
 
-卸载脚本只删除 lite 自己管理的 Xray、Nginx site、续期 hook 和网站目录，不卸载 Nginx/Certbot 等系统软件包，不修改 Nginx default，也不会自动删除 Let's Encrypt 证书，以免误删其他服务共享的证书。
+卸载脚本只删除 lite 自己管理的 Xray、Nginx site、续期 hook 和网站目录，不卸载 Nginx/Certbot 等系统软件包，不修改 Nginx default，也不会自动删除 Let's Encrypt 证书或 `/swapfile`，以免误删其他服务正在使用的系统资源。
 
 ## 需要开放的端口
 
@@ -167,7 +158,7 @@ sudo bash uninstall-autoXRAY-lite.sh --purge
 |---:|---|---|
 | 80 | TCP | Let's Encrypt HTTP-01 和 HTTPS 跳转 |
 | 443 | TCP | VLESS RAW/XHTTP REALITY |
-| 8080 | UDP | Hysteria2 |
+| 443 | UDP | Hysteria2 |
 
 `3333/TCP` 和 `9443/TCP` 只监听回环，不应在防火墙中开放。
 

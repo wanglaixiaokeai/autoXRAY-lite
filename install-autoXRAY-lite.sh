@@ -6,12 +6,10 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-readonly XRAY_VERSION="v26.7.11"
-readonly XRAY_AMD64_SHA256="aa11c3685c71da0ffc71e511db50404609e7e963bb914b048f59a6a00af8930e"
-readonly XRAY_ARM64_SHA256="89cfe01674d7c9f6847b7dd9389537be9acb3b9dc3c6cb9fdeba87a3e4e57fc1"
-readonly LITE_VERSION="v0.2.1"
-readonly DEFAULT_HY2_UP_MBPS="50"
-readonly DEFAULT_HY2_DOWN_MBPS="200"
+readonly XRAY_VERSION="v26.7.28"
+readonly XRAY_AMD64_SHA256="8195d909f1109b8f3d99eefe401a3c451d7bf4af71f24d3815420f77e5dd2a40"
+readonly XRAY_ARM64_SHA256="f5698bb218ada3b4022db26fafc39601c5f53b46b19eb76c9616325985807501"
+readonly LITE_VERSION="v0.3.0"
 readonly STATE_DIR="/etc/autoXRAY-lite"
 readonly STATE_FILE="${STATE_DIR}/state.env"
 readonly MARKER_FILE="${STATE_DIR}/managed"
@@ -54,12 +52,20 @@ require_root_and_os() {
     die "仅支持 Debian 12；检测到 ${PRETTY_NAME:-unknown}。"
 }
 
-check_memory_headroom() {
+ensure_memory_headroom() {
   local mem_kib swap_kib
   mem_kib="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
   swap_kib="$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)"
   if (( mem_kib < 600000 && swap_kib == 0 )); then
-    warn "内存不足 600 MiB 且没有 Swap；运行期通常可用，但 APT/Certbot 安装阶段可能触发 OOM。建议准备 512 MiB Swap。"
+    [[ ! -e /swapfile ]] || die "内存不足 600 MiB、没有活动 Swap，但 /swapfile 已存在；请先人工检查，安装器不会覆盖。"
+    log "内存不足 600 MiB 且没有 Swap；创建 1 GiB /swapfile，避免 APT/Certbot 触发 OOM。"
+    if ! fallocate -l 1G /swapfile; then
+      dd if=/dev/zero of=/swapfile bs=1M count=1024 status=progress
+    fi
+    chmod 600 /swapfile
+    mkswap /swapfile >/dev/null
+    swapon /swapfile
+    grep -qE '^/swapfile[[:space:]]' /etc/fstab || printf '/swapfile none swap sw 0 0\n' >>/etc/fstab
   fi
 }
 
@@ -82,12 +88,6 @@ validate_email() {
   local value=$1
   [[ "$value" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}$ ]] || \
     die "邮箱格式无效：$value"
-}
-
-validate_mbps() {
-  local name=$1 value=$2
-  [[ "$value" =~ ^(0|[1-9][0-9]*)$ ]] || die "${name} 必须是整数 Mbps：${value}"
-  (( 10#$value >= 1 && 10#$value <= 10000 )) || die "${name} 必须在 1-10000 Mbps 之间：${value}"
 }
 
 listener_tcp() {
@@ -130,7 +130,7 @@ check_ports() {
     fi
   fi
 
-  assert_udp_free 8080
+  assert_udp_free 443
 }
 
 check_existing_installation() {
@@ -145,8 +145,6 @@ check_existing_installation() {
 load_or_initialize_identity() {
   local requested_domain=${1:-}
   local requested_email=${2:-}
-  local requested_hy2_up=${HY2_UP_MBPS:-$DEFAULT_HY2_UP_MBPS}
-  local requested_hy2_down=${HY2_DOWN_MBPS:-$DEFAULT_HY2_DOWN_MBPS}
 
   if [[ -f "$STATE_FILE" ]]; then
     [[ "$(stat -c '%U:%G' "$STATE_FILE")" == "root:root" ]] || die "状态文件必须属于 root:root。"
@@ -154,8 +152,6 @@ load_or_initialize_identity() {
     # state.env 只由本脚本写入，值在写入前均经过格式约束。
     # shellcheck disable=SC1090
     source "$STATE_FILE"
-    HY2_UP_MBPS="${HY2_UP_MBPS:-$requested_hy2_up}"
-    HY2_DOWN_MBPS="${HY2_DOWN_MBPS:-$requested_hy2_down}"
     validate_domain "$DOMAIN"
     validate_email "$EMAIL"
     if [[ -n "$requested_domain" && "$requested_domain" != "$DOMAIN" ]]; then
@@ -166,14 +162,10 @@ load_or_initialize_identity() {
     [[ -n "$requested_domain" ]] || die "用法：sudo bash $0 <域名> [邮箱]"
     DOMAIN="$requested_domain"
     EMAIL="${requested_email:-admin@${DOMAIN}}"
-    HY2_UP_MBPS="$requested_hy2_up"
-    HY2_DOWN_MBPS="$requested_hy2_down"
     validate_domain "$DOMAIN"
     validate_email "$EMAIL"
   fi
 
-  validate_mbps "HY2_UP_MBPS" "$HY2_UP_MBPS"
-  validate_mbps "HY2_DOWN_MBPS" "$HY2_DOWN_MBPS"
 }
 
 install_packages() {
@@ -263,8 +255,6 @@ REALITY_PRIVATE_KEY='${REALITY_PRIVATE_KEY}'
 REALITY_PUBLIC_KEY='${REALITY_PUBLIC_KEY}'
 SHORT_ID='${SHORT_ID}'
 HY2_PASSWORD='${HY2_PASSWORD}'
-HY2_UP_MBPS='${HY2_UP_MBPS}'
-HY2_DOWN_MBPS='${HY2_DOWN_MBPS}'
 XHTTP_PATH='${XHTTP_PATH}'
 SUBSCRIPTION_PATH='${SUBSCRIPTION_PATH}'
 EOF
@@ -536,7 +526,7 @@ write_xray_server_config() {
     {
       "tag": "hysteria2",
       "listen": "0.0.0.0",
-      "port": 8080,
+      "port": 443,
       "protocol": "hysteria",
       "settings": {
         "version": 2,
@@ -562,15 +552,16 @@ write_xray_server_config() {
         },
         "hysteriaSettings": {
           "version": 2,
-          "auth": "${HY2_PASSWORD}"
+          "auth": "${HY2_PASSWORD}",
+          "udpIdleTimeout": 60,
+          "masquerade": {
+            "type": "file",
+            "dir": "${WEB_ROOT}"
+          }
         },
         "finalmask": {
           "quicParams": {
-            "congestion": "brutal",
-            "brutalUp": "${HY2_DOWN_MBPS} mbps",
-            "brutalDown": "${HY2_UP_MBPS} mbps",
-            "keepAlivePeriod": 0,
-            "maxIncomingStreams": 256
+            "maxIncomingStreams": 128
           }
         }
       }
@@ -638,16 +629,26 @@ Wants=network-online.target
 Type=simple
 User=${XRAY_USER}
 Group=${XRAY_GROUP}
+Environment=GOMEMLIMIT=256MiB
+ExecStartPre=${XRAY_BIN} run -test -config ${XRAY_CONFIG}
 ExecStart=${XRAY_BIN} run -config ${XRAY_CONFIG}
 Restart=on-failure
 RestartPreventExitStatus=23
-LimitNOFILE=1048576
+LimitNOFILE=65536
+TasksMax=512
+UMask=0077
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectHome=true
 ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
 [Install]
@@ -693,14 +694,14 @@ write_client_files() {
   local extra_json extra_encoded path_encoded raw_uri xhttp_uri hy2_uri
   install -d -o root -g www-data -m 0750 "$CLIENT_DIR"
 
-  # 2 vCPU/低内存平衡配置：保留吞吐所需并发，减少 Padding，并延长复用时间。
-  extra_json='{"noGRPCHeader":false,"scMaxEachPostBytes":1500000,"scMinPostsIntervalMs":20,"scStreamUpServerSecs":"120-300","xPaddingBytes":"100-300","xmux":{"cMaxReuseTimes":"1000-3000","hKeepAlivePeriod":0,"hMaxRequestTimes":"400-700","hMaxReusableSecs":"1200-1800","maxConcurrency":"2-3","maxConnections":0}}'
+  # 固定最多三条外层连接，避免低 maxConcurrency 在多设备路由器上放大 TLS/REALITY 连接数。
+  extra_json='{"noGRPCHeader":false,"xPaddingBytes":"100-300","xmux":{"maxConnections":3,"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000","hKeepAlivePeriod":0}}'
   extra_encoded="$(jq -rn --arg value "$extra_json" '$value|@uri')"
   path_encoded="$(jq -rn --arg value "/${XHTTP_PATH}" '$value|@uri')"
 
   raw_uri="vless://${UUID}@${DOMAIN}:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${DOMAIN}&fp=chrome&pbk=${REALITY_PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp&headerType=none#autoXRAY-lite-RAW-REALITY-Vision"
   xhttp_uri="vless://${UUID}@${DOMAIN}:443?encryption=none&security=reality&sni=${DOMAIN}&fp=chrome&pbk=${REALITY_PUBLIC_KEY}&sid=${SHORT_ID}&type=xhttp&mode=stream-one&path=${path_encoded}&extra=${extra_encoded}#autoXRAY-lite-XHTTP-REALITY-EXTRA"
-  hy2_uri="hy2://${HY2_PASSWORD}@${DOMAIN}:8080/?sni=${DOMAIN}&alpn=h3#autoXRAY-lite-Hysteria2"
+  hy2_uri="hysteria2://${HY2_PASSWORD}@${DOMAIN}:443?sni=${DOMAIN}#autoXRAY-lite-Hysteria2"
 
   printf '%s\n%s\n%s\n' "$raw_uri" "$xhttp_uri" "$hy2_uri" >"${CLIENT_DIR}/share-links.txt"
   base64 -w 0 "${CLIENT_DIR}/share-links.txt" >"${CLIENT_DIR}/subscription.txt"
@@ -792,7 +793,7 @@ EOF
       "protocol": "hysteria",
       "settings": {
         "address": "${DOMAIN}",
-        "port": 8080,
+        "port": 443,
         "version": 2
       },
       "streamSettings": {
@@ -805,13 +806,6 @@ EOF
         "hysteriaSettings": {
           "version": 2,
           "auth": "${HY2_PASSWORD}"
-        },
-        "finalmask": {
-          "quicParams": {
-            "congestion": "brutal",
-            "brutalUp": "${HY2_UP_MBPS} mbps",
-            "brutalDown": "${HY2_DOWN_MBPS} mbps"
-          }
         }
       }
     }
@@ -869,9 +863,7 @@ EOF
       "type": "hysteria2",
       "tag": "hysteria2",
       "server": "${DOMAIN}",
-      "server_port": 8080,
-      "up_mbps": ${HY2_UP_MBPS},
-      "down_mbps": ${HY2_DOWN_MBPS},
+      "server_port": 443,
       "password": "${HY2_PASSWORD}",
       "tls": {
         "enabled": true,
@@ -949,12 +941,12 @@ ${xhttp_uri}
 
 Hysteria2:
 ${hy2_uri}
-Brutal 带宽:      上传 ${HY2_UP_MBPS} Mbps / 下载 ${HY2_DOWN_MBPS} Mbps
+拥塞控制:         默认 BBR（不写固定 Brutal 带宽）
 
 请在云安全组/防火墙中仅放行：
 - TCP 80   （Let's Encrypt HTTP-01）
 - TCP 443  （VLESS REALITY）
-- UDP 8080 （Hysteria2）
+- UDP 443  （Hysteria2；与 TCP 443 不冲突）
 
 不要开放 TCP 3333 或 TCP 9443，它们只供本机使用。
 ============================================================
@@ -963,7 +955,7 @@ EOF
 
 main() {
   require_root_and_os
-  check_memory_headroom
+  ensure_memory_headroom
   ensure_preflight_tools
   check_existing_installation
   load_or_initialize_identity "${1:-}" "${2:-}"
