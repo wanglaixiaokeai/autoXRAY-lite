@@ -9,7 +9,7 @@ umask 077
 readonly XRAY_VERSION="v26.7.28"
 readonly XRAY_AMD64_SHA256="8195d909f1109b8f3d99eefe401a3c451d7bf4af71f24d3815420f77e5dd2a40"
 readonly XRAY_ARM64_SHA256="f5698bb218ada3b4022db26fafc39601c5f53b46b19eb76c9616325985807501"
-readonly LITE_VERSION="v0.3.0"
+readonly LITE_VERSION="v0.4.0"
 readonly STATE_DIR="/etc/autoXRAY-lite"
 readonly STATE_FILE="${STATE_DIR}/state.env"
 readonly MARKER_FILE="${STATE_DIR}/managed"
@@ -53,18 +53,26 @@ require_root_and_os() {
 }
 
 ensure_memory_headroom() {
-  local mem_kib swap_kib
+  local mem_kib swap_kib free_kib
+  local -r swap_size_mib=512
+  local -r minimum_free_after_swap_kib=524288
   mem_kib="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
   swap_kib="$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)"
   if (( mem_kib < 600000 && swap_kib == 0 )); then
     [[ ! -e /swapfile ]] || die "内存不足 600 MiB、没有活动 Swap，但 /swapfile 已存在；请先人工检查，安装器不会覆盖。"
-    log "内存不足 600 MiB 且没有 Swap；创建 1 GiB /swapfile，避免 APT/Certbot 触发 OOM。"
-    if ! fallocate -l 1G /swapfile; then
-      dd if=/dev/zero of=/swapfile bs=1M count=1024 status=progress
+    free_kib="$(df -Pk / | awk 'NR == 2 {print $4}')"
+    (( free_kib >= swap_size_mib * 1024 + minimum_free_after_swap_kib )) || \
+      die "磁盘空间不足：创建 ${swap_size_mib} MiB Swap 后必须至少保留 512 MiB。"
+    log "内存不足 600 MiB 且没有 Swap；创建 ${swap_size_mib} MiB /swapfile，兼顾安装峰值与小磁盘空间。"
+    if ! fallocate -l "${swap_size_mib}M" /swapfile; then
+      dd if=/dev/zero of=/swapfile bs=1M count="$swap_size_mib" status=progress
     fi
-    chmod 600 /swapfile
-    mkswap /swapfile >/dev/null
-    swapon /swapfile
+    if ! { chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile; }; then
+      swapoff /swapfile 2>/dev/null || true
+      rm -f -- /swapfile
+      warn "当前虚拟化环境拒绝启用 Swap；已清理临时文件，将在现有内存下继续安装。"
+      return
+    fi
     grep -qE '^/swapfile[[:space:]]' /etc/fstab || printf '/swapfile none swap sw 0 0\n' >>/etc/fstab
   fi
 }
@@ -169,11 +177,16 @@ load_or_initialize_identity() {
 }
 
 install_packages() {
+  local -a packages=(adduser ca-certificates certbot curl iproute2 jq openssl unzip)
+  if ! command -v nginx >/dev/null 2>&1; then
+    packages+=(nginx-light)
+  fi
+
   log "安装 Debian 12 软件包。"
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
-  apt-get install -y --no-install-recommends \
-    adduser ca-certificates certbot curl dnsutils iproute2 jq nginx openssl unzip
+  apt-get install -y --no-install-recommends "${packages[@]}"
+  apt-get clean
 
   nginx -t
   systemctl enable --now nginx
@@ -561,7 +574,7 @@ write_xray_server_config() {
         },
         "finalmask": {
           "quicParams": {
-            "maxIncomingStreams": 128
+            "maxIncomingStreams": 64
           }
         }
       }
@@ -629,13 +642,15 @@ Wants=network-online.target
 Type=simple
 User=${XRAY_USER}
 Group=${XRAY_GROUP}
-Environment=GOMEMLIMIT=256MiB
+Environment=GOMEMLIMIT=192MiB
 ExecStartPre=${XRAY_BIN} run -test -config ${XRAY_CONFIG}
 ExecStart=${XRAY_BIN} run -config ${XRAY_CONFIG}
 Restart=on-failure
+RestartSec=2s
 RestartPreventExitStatus=23
+MemoryMax=256M
 LimitNOFILE=65536
-TasksMax=512
+TasksMax=256
 UMask=0077
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
@@ -955,7 +970,6 @@ EOF
 
 main() {
   require_root_and_os
-  ensure_memory_headroom
   ensure_preflight_tools
   check_existing_installation
   load_or_initialize_identity "${1:-}" "${2:-}"
@@ -967,6 +981,7 @@ main() {
   fi
 
   check_ports
+  ensure_memory_headroom
   install_packages
   create_service_identity
   check_nginx_domain_conflict
